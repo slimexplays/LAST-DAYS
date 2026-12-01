@@ -5,10 +5,7 @@ name: emulator-run-probe
 # Temporary - safe to delete.
 
 on:
-  workflow_dispatch:
-  push:
-    paths:
-      - '.github/workflows/emulator-run-probe.yml'
+  workflow_dispatch:   # manual only: AVD boot is unreliable on hosted runners
 
 permissions:
   contents: write
