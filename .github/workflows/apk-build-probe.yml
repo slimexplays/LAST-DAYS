@@ -192,14 +192,36 @@ jobs:
           } > app/out/report.md
           cat app/out/report.md
 
+      - name: Echo report as annotations (log-independent verification channel)
+        if: always()
+        run: |
+          # Actions logs/artifacts are unreachable from the agent sandbox, so we
+          # surface key facts as check-run annotations, which are readable via API.
+          n=0
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            echo "::notice title=APK Report::${line//%/％}"
+            n=$((n+1)); [ $n -ge 90 ] && break
+          done < app/out/report.md
+
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -e
           TAG="probe-${{ github.run_number }}"
-          gh release create "$TAG" app/out/last-days-probe.apk \
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          out="$(gh release create "$TAG" app/out/last-days-probe.apk \
             --title "LAST DAYS toolchain probe" \
-            --notes-file app/out/report.md
+            --notes-file app/out/report.md 2>&1)" && rc=0 || rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "$out"
+            while IFS= read -r line; do
+              echo "::error title=release-create-failed::${line//%/％}"
+            done <<< "$out"
+            exit $rc
+          fi
           echo "published $TAG"
-          gh release view "$TAG" --json assets --jq '.assets[] | {name,size,download: .url}'
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) bytes"' 2>&1 | while IFS= read -r l; do
+              echo "::notice title=release-asset::$l"
+            done
