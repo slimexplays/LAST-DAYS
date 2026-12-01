@@ -1,0 +1,100 @@
+name: emulator-run-probe
+
+# Can an Android emulator actually boot on a GitHub-hosted runner and run the
+# built native APK? This decides how much real testing is possible.
+# Temporary - safe to delete.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/emulator-run-probe.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Report virtualization capability
+        run: |
+          KVM="absent"; [ -e /dev/kvm ] && KVM="present"
+          FLAGS=$(grep -o -m1 -E 'vmx|svm' /proc/cpuinfo | head -1 || echo none)
+          echo "::notice title=Virtualization::kvm=$KVM cpu_virt_flag=$FLAGS nproc=$(nproc)"
+
+      - name: Fetch the APK built by the previous workflow
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p apk
+          TAG="$(gh release list --limit 20 --json tagName,createdAt \
+                 --jq 'map(select(.tagName|startswith("probe-")))|sort_by(.createdAt)|last|.tagName')"
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          echo "downloading from $TAG"
+          gh release download "$TAG" --pattern '*.apk' --dir apk
+          ls -la apk
+
+      - name: Boot emulator, install, launch, verify a frame rendered
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          force-avd-creation: false
+          emulator-options: -no-window -no-snapshot -no-audio -no-boot-anim -gpu swiftshader_indirect
+          disable-animations: true
+          script: |
+            set -x
+            adb wait-for-device
+            adb shell getprop ro.build.version.sdk
+            adb install -r apk/last-days-probe.apk
+            adb shell am start -W -n com.lastdays.probe/android.app.NativeActivity
+            sleep 20
+            adb shell pidof com.lastdays.probe && echo "::notice title=Process::ALIVE"
+            echo "--- our engine log ---"
+            adb logcat -d -s LastDaysProbe:* | tail -20
+            adb logcat -d -s LastDaysProbe:* | tail -20 | while IFS= read -r l; do
+              echo "::notice title=EngineLog::$(echo "$l" | sed 's/%/％/g; s/:/·/g')"
+            done
+            adb exec-out screencap -p > shot.png
+            python3 - <<'PY'
+            import struct, zlib, sys
+            d = open('shot.png','rb').read()
+            # minimal PNG decode (no PIL on runner guarantee) -> report size + center pixel
+            pos, w, h, idat = 8, None, None, b''
+            while pos < len(d):
+                ln = struct.unpack('>I', d[pos:pos+4])[0]; typ = d[pos+4:pos+8]
+                data = d[pos+8:pos+8+ln]
+                if typ == b'IHDR':
+                    w, h, bd, ct = struct.unpack('>IIBB', data[:10])
+                elif typ == b'IDAT': idat += data
+                pos += 12 + ln
+            raw = zlib.decompress(idat)
+            bpp = 4 if ct == 6 else 3
+            stride = w*bpp + 1
+            def px(x, y):
+                off = y*stride + 1 + x*bpp
+                return tuple(raw[off:off+3])
+            print("PNG", w, "x", h, "colortype", ct)
+            for name,(x,y) in {"top-left":(w//8,h//8),"center":(w//2,h//2),"bottom-right":(w*7//8,h*7//8)}.items():
+                print(f"{name} pixel RGB = {px(x,y)}")
+            centers = [px(w//2, h//2)]
+            print("expected if GLES clear worked: approx (31,41,23)")
+            print("RESULT:", "RENDERED_GLES_FRAME" if all(abs(c-31)<12 or abs(c-41)<12 for c in centers[0]) else "check manually")
+            PY
+            echo "::notice title=Screenshot::$(stat -c%s shot.png) bytes"
+            gh release upload "$TAG" shot.png --clobber || echo "upload failed"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+
+      - name: Publish screenshot to release
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la *.png 2>/dev/null || echo "no screenshot captured"
