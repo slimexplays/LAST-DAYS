@@ -192,21 +192,15 @@ jobs:
           } > app/out/report.md
           cat app/out/report.md
 
-      - name: Echo report as annotations (log-independent verification channel)
+      - name: Surface environment facts as one annotation (log-independent)
         if: always()
         run: |
-          # Actions logs/artifacts are unreachable from the agent sandbox, so we
-          # surface key facts as check-run annotations, which are readable via API.
-          n=0
-          while IFS= read -r line; do
-            [ -z "$line" ] && continue
-            echo "::notice title=APK Report::${line//%/％}"
-            n=$((n+1)); [ $n -ge 90 ] && break
-          done < app/out/report.md
-
+          MSG="OS=$RUNNER_OS | SDK_BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1) | PLATFORMS=$(ls $ANDROID_HOME/platforms | tr '\n' ',') | NDK=$(ls $ANDROID_HOME/ndk 2>/dev/null | tr '\n' ',') | JAVA=$(java -version 2>&1 | head -1) | APK_BYTES=$(stat -c%s app/out/last-days-probe.apk) | SHA256=$(sha256sum app/out/last-days-probe.apk | cut -d' ' -f1)"
+          echo "::notice title=ProbeEnv::${MSG}"
       - name: Publish to GitHub Releases
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="probe-${{ github.run_number }}"
           echo "TAG=$TAG" >> $GITHUB_ENV
