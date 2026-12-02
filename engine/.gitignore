@@ -1,0 +1,7 @@
+# CMake / build outputs (these directory names are also excluded from workspace snapshots)
+build/
+build-*/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json

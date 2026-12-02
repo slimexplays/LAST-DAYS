@@ -1,0 +1,92 @@
+name: toolchain-probe
+
+# Temporary capability probe: verifies the GitHub Actions runner has a usable
+# Android SDK + NDK + JDK and that the NDK can cross-compile and ship artifacts.
+# Safe to delete once the build pipeline is established.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/toolchain-probe.yml'
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Runner identity
+        run: |
+          echo "image:  $ImageOS / $RUNNER_OS $RUNNER_ARCH"
+          uname -a
+          echo "cpus:   $(nproc)"
+          free -h
+          df -h /
+
+      - name: Android SDK inventory
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          echo "--- sdk root ---"
+          ls -1 "$ANDROID_HOME"
+          echo "--- installed ndk ---"
+          ls -1 "$ANDROID_HOME/ndk" 2>/dev/null || echo "no bundled ndk dir"
+          echo "--- build-tools ---"
+          ls -1 "$ANDROID_HOME/build-tools" 2>/dev/null || true
+          echo "--- platforms ---"
+          ls -1 "$ANDROID_HOME/platforms" 2>/dev/null || true
+          echo "--- sdkmanager (installed) ---"
+          (yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --list_installed 2>/dev/null) | head -40
+
+      - name: JVM and build tools
+        run: |
+          java -version 2>&1 || true
+          javac -version 2>&1 || true
+          for t in gradle cmake ninja aapt2 apksigner adb zipalign; do
+            printf '%-10s %s\n' "$t" "$(command -v $t || echo MISSING)"
+          done
+          cmake --version | head -1 || true
+          ninja --version || true
+
+      - name: NDK cross-compile smoke test
+        run: |
+          set -o pipefail
+          NDK="${ANDROID_NDK_HOME:-}"
+          [ -z "$NDK" ] && NDK="$ANDROID_NDK_ROOT"
+          [ -z "$NDK" ] && NDK="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | tail -1)"
+          echo "USING_NDK=$NDK"
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          "$TC/bin/clang" --version | head -2
+          mkdir -p /tmp/smoke && cd /tmp/smoke
+          cat > probe.cpp <<'CPP'
+          #include <vector>
+          #include <numeric>
+          extern "C" int last_days_probe() {
+              std::vector<int> v(64);
+              std::iota(v.begin(), v.end(), 0);
+              return std::accumulate(v.begin(), v.end(), 0);
+          }
+          CPP
+          set -x
+          "$TC/bin/clang++" --target=aarch64-linux-android24 -shared -fPIC -O2 \
+            -static-libstdc++ probe.cpp -o libprobe-arm64-v8a.so
+          "$TC/bin/clang++" --target=armv7a-linux-androideabi24 -shared -fPIC -O2 \
+            -static-libstdc++ probe.cpp -o libprobe-armeabi-v7a.so
+          "$TC/bin/clang++" --target=x86_64-linux-android24 -shared -fPIC -O2 \
+            -static-libstdc++ probe.cpp -o libprobe-x86_64.so
+          set +x
+          ls -la *.so
+          echo "--- ELF header (should report AArch64) ---"
+          "$TC/bin/llvm-readelf" -h libprobe-arm64-v8a.so | grep -E 'Class|Machine|Type'
+
+      - name: Virtualization on runner
+        run: |
+          ls -l /dev/kvm 2>/dev/null || echo "no /dev/kvm (no hardware-accelerated emulator)"
+
+      - name: Artifact round-trip
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-native-libs
+          path: /tmp/smoke/*.so
+          if-no-files-found: error

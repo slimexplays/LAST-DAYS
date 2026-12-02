@@ -1,0 +1,15 @@
+# Build artefacts - never committed. APKs ship via GitHub Releases.
+build/
+build-*/
+out/
+dist/
+*.apk
+*.aab
+*.o
+*.a
+*.so
+# Local editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+*.swp

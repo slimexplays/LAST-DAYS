@@ -1,0 +1,221 @@
+name: apk-build-probe
+
+# End-to-end verification that this workspace can produce a real, signed,
+# installable Android APK from pure C++ (no Gradle, no Java, no engine) and
+# publish it somewhere the user can download. Temporary - safe to delete.
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/apk-build-probe.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Resolve toolchain paths
+        id: tc
+        run: |
+          set -e
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)"
+          PLATFORM="$(ls -d "$ANDROID_HOME"/platforms/android-*/ | sort -V | tail -1)"
+          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+          [ -z "$NDK" ] && NDK="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "BT=$BT"       >> $GITHUB_OUTPUT
+          echo "PLATFORM=$PLATFORM" >> $GITHUB_OUTPUT
+          echo "NDK=$NDK"     >> $GITHUB_OUTPUT
+          echo "build-tools: $BT"
+          echo "platform:    $PLATFORM"
+          echo "ndk:         $NDK"
+          "$BT/aapt2" version
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version | head -1
+
+      - name: Compile native entry point (pure C++, NativeActivity + GLES2)
+        run: |
+          set -e
+          NDK='${{ steps.tc.outputs.NDK }}'
+          TC="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          mkdir -p app/jni app/lib/arm64-v8a
+          cp "$NDK/sources/android/native_app_glue/android_native_app_glue.c" app/jni/
+          cp "$NDK/sources/android/native_app_glue/android_native_app_glue.h" app/jni/
+
+          cat > app/jni/main.c <<'C'
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <android/log.h>
+          #include <android_native_app_glue.h>
+          #include <string.h>
+          #include <unistd.h>
+
+          #define TAG "LastDaysProbe"
+
+          static int engine_init_display(struct android_app* app) {
+              (void)app;
+              EGLDisplay dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              if (eglInitialize(dpy, 0, 0) != EGL_TRUE) return -1;
+              const EGLint cfg_attr[] = {
+                  EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                  EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+                  EGL_BLUE_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_RED_SIZE, 8,
+                  EGL_NONE
+              };
+              EGLConfig cfg; EGLint n = 0;
+              if (!eglChooseConfig(dpy, cfg_attr, &cfg, 1, &n) || n < 1) return -1;
+              EGLint fmt; eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &fmt);
+              ANativeWindow_setBuffersGeometry(app->window, 0, 0, fmt);
+
+              EGLSurface surf = eglCreateWindowSurface(dpy, cfg, app->window, NULL);
+              const EGLint ctx_attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
+              EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx_attr);
+              if (eglMakeCurrent(dpy, surf, surf, ctx) == EGL_FALSE) return -1;
+
+              __android_log_print(ANDROID_LOG_INFO, TAG, "EGL ok: %s",
+                                  glGetString(GL_VERSION));
+              glClearColor(0.12f, 0.16f, 0.09f, 1.0f);
+              glClear(GL_COLOR_BUFFER_BIT);
+              eglSwapBuffers(dpy, surf);
+              __android_log_print(ANDROID_LOG_INFO, TAG, "first frame presented");
+              return 0;
+          }
+
+          void android_main(struct android_app* app) {
+              app_dummy();
+              __android_log_print(ANDROID_LOG_INFO, TAG, "android_main entered");
+              int state = 0;
+              while (!app->destroyRequested) {
+                  struct android_poll_source* src;
+                  int events; int timeout = state ? -1 : 0;
+                  while (ALooper_pollOnce(timeout, NULL, &events, (void**)&src) >= 0) {
+                      if (src) src->process(app, src);
+                      if (app->destroyRequested) return;
+                  }
+                  if (state == 0 && app->window != NULL) {
+                      state = engine_init_display(app);
+                      __android_log_print(ANDROID_LOG_INFO, TAG,
+                                          "init result=%d", state);
+                  }
+              }
+          }
+          C
+
+          "$TC/bin/clang" --target=aarch64-linux-android26 -O2 -fPIC -shared \
+            -I app/jni app/jni/main.c app/jni/android_native_app_glue.c \
+            -o app/lib/arm64-v8a/libmain.so \
+            -landroid -llog -lEGL -lGLESv2 -u ANativeActivity_onCreate
+          ls -la app/lib/arm64-v8a/
+          "$TC/bin/llvm-readelf" -d app/lib/arm64-v8a/libmain.so | grep NEEDED
+
+      - name: Package, align and sign APK (aapt2 + zipalign + apksigner)
+        run: |
+          set -e
+          BT='${{ steps.tc.outputs.BT }}'
+          PLATFORM='${{ steps.tc.outputs.PLATFORM }}'
+          mkdir -p app/out
+
+          cat > app/AndroidManifest.xml <<'XML'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.lastdays.probe">
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <application android:label="LAST DAYS Probe" android:hasCode="false">
+                  <activity android:name="android.app.NativeActivity"
+                      android:label="LAST DAYS Probe"
+                      android:exported="true"
+                      android:configChanges="orientation|keyboardHidden|screenSize">
+                      <meta-data android:name="android.app.lib_name" android:value="main" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          XML
+
+          "$BT/aapt2" link -I "${PLATFORM}android.jar" \
+            --manifest app/AndroidManifest.xml \
+            --min-sdk-version 26 --target-sdk-version 34 \
+            -o app/out/base.apk
+          cd app && zip -q -0 -r out/base.apk lib && cd ..
+
+          "$BT/zipalign" -p -f 4 app/out/base.apk app/out/aligned.apk
+
+          keytool -genkeypair -keystore app/out/debug.keystore -alias lddbg \
+            -storepass android -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=LAST DAYS Probe,O=Arena,C=IN" 2>/dev/null
+
+          "$BT/apksigner" sign --ks app/out/debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --out app/out/last-days-probe.apk app/out/aligned.apk
+
+          "$BT/apksigner" verify --verbose app/out/last-days-probe.apk
+          ls -la app/out/last-days-probe.apk
+
+      - name: Inspect the built APK and write report
+        run: |
+          set -e
+          BT='${{ steps.tc.outputs.BT }}'
+          APK=app/out/last-days-probe.apk
+          {
+            echo "## APK verification report"
+            echo
+            echo "Built from pure C++ / NDK / NativeActivity. No Gradle, no Java, no dex, no game engine."
+            echo
+            echo '### badging'
+            echo '```'
+            "$BT/aapt2" dump badging "$APK" | head -20
+            echo '```'
+            echo '### contents'
+            echo '```'
+            unzip -l "$APK"
+            echo '```'
+            echo '### signature'
+            echo '```'
+            "$BT/apksigner" verify --print-certs "$APK"
+            echo '```'
+            echo '### native lib'
+            echo '```'
+            NDK='${{ steps.tc.outputs.NDK }}'
+            mkdir -p /tmp/x && cd /tmp/x && unzip -oq "$OLDPWD/$APK" 'lib/*'
+            "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -h lib/arm64-v8a/libmain.so | grep -E 'Class|Machine|Type'
+            cd "$OLDPWD"
+            echo '```'
+            echo '### sha256'
+            echo '```'
+            sha256sum "$APK"
+            echo '```'
+          } > app/out/report.md
+          cat app/out/report.md
+
+      - name: Surface environment facts as one annotation (log-independent)
+        if: always()
+        run: |
+          MSG="OS=$RUNNER_OS | SDK_BUILD_TOOLS=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1) | PLATFORMS=$(ls $ANDROID_HOME/platforms | tr '\n' ',') | NDK=$(ls $ANDROID_HOME/ndk 2>/dev/null | tr '\n' ',') | JAVA=$(java -version 2>&1 | head -1) | APK_BYTES=$(stat -c%s app/out/last-days-probe.apk) | SHA256=$(sha256sum app/out/last-days-probe.apk | cut -d' ' -f1)"
+          echo "::notice title=ProbeEnv::${MSG}"
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="probe-${{ github.run_number }}"
+          echo "TAG=$TAG" >> $GITHUB_ENV
+          out="$(gh release create "$TAG" app/out/last-days-probe.apk \
+            --title "LAST DAYS toolchain probe" \
+            --notes-file app/out/report.md 2>&1)" && rc=0 || rc=$?
+          if [ $rc -ne 0 ]; then
+            echo "$out"
+            while IFS= read -r line; do
+              echo "::error title=release-create-failed::${line//%/％}"
+            done <<< "$out"
+            exit $rc
+          fi
+          echo "published $TAG"
+          gh release view "$TAG" --json assets \
+            --jq '.assets[] | "\(.name) \(.size) bytes"' 2>&1 | while IFS= read -r l; do
+              echo "::notice title=release-asset::$l"
+            done

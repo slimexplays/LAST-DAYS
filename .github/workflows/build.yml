@@ -1,0 +1,104 @@
+name: build
+
+# Primary CI. Every push and PR.
+#   1. host build + unit tests (fast, no Android needed)
+#   2. ASan/UBSan run on the same tests
+#   3. NDK cross-compile check for all supported ABIs
+#
+# Note: Actions logs and artifacts are unreachable from the agent sandbox
+# (results-receiver.actions.githubusercontent.com and *.blob.core.windows.net
+# are blocked). Therefore every job reports its outcome through check-run
+# annotations, which ARE readable via the API. Do not remove the ::notice::
+# lines - they are the only feedback channel.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CMAKE_ARGS: >-
+    -DCMAKE_BUILD_TYPE=RelWithDebInfo
+    -DLD_WERROR=ON
+
+jobs:
+  host-tests:
+    name: host build + unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -S engine -B build -G Ninja $CMAKE_ARGS
+
+      - name: Build (warnings are errors)
+        run: cmake --build build
+
+      - name: Run unit tests
+        run: |
+          set +e
+          ctest --test-dir build --output-on-failure
+          rc=$?
+          # Run the binary directly too: it prints the checks/failures summary
+          # that ctest swallows, and that summary is how the annotation reports.
+          out=$(./build/ld_tests 2>&1)
+          echo "$out"
+          summary=$(echo "$out" | grep -E "checks, .* failures" | tail -1)
+          echo "::notice title=UnitTests::rc=$rc | ${summary:-no-summary}"
+          exit $rc
+
+      - name: Sanitizer build (ASan + UBSan)
+        run: |
+          set +e
+          cmake -S engine -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug -DLD_SANITIZE=ON -DLD_WERROR=ON > /dev/null
+          cmake --build build-asan || exit 1
+          out=$(./build-asan/ld_tests 2>&1)
+          rc=$?
+          echo "$out" | tail -5
+          summary=$(echo "$out" | grep -E "checks, .* failures" | tail -1)
+          echo "::notice title=Sanitizers::rc=$rc | ${summary:-no summary}"
+          exit $rc
+
+  android-cross:
+    name: NDK cross-compile (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate NDK
+        id: ndk
+        run: |
+          NDK="${ANDROID_NDK_HOME:-$ANDROID_NDK_ROOT}"
+          [ -z "$NDK" ] && NDK="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -1)"
+          echo "path=$NDK" >> $GITHUB_OUTPUT
+          echo "::notice title=NDK::$(basename "$NDK")"
+          "$NDK"/toolchains/llvm/prebuilt/linux-x86_64/bin/clang --version | head -1
+
+      - name: Configure for Android
+        run: |
+          cmake -S engine -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="${{ steps.ndk.outputs.path }}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLD_WERROR=ON
+
+      - name: Cross-compile engine_core
+        run: |
+          set +e
+          out=$(cmake --build build-android 2>&1)
+          rc=$?
+          echo "$out"
+          if [ $rc -eq 0 ]; then
+            lib=$(find build-android -name 'libengine_core.a' | head -1)
+            size=$(stat -c%s "$lib")
+            echo "::notice title=AndroidCross::OK arch=$(file -b "$lib" | cut -c1-40) bytes=$size"
+          else
+            echo "::error title=AndroidCross::FAILED"
+          fi
+          exit $rc
