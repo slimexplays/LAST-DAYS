@@ -41,11 +41,14 @@ jobs:
       - name: Run unit tests
         run: |
           set +e
-          out=$(ctest --test-dir build --output-on-failure 2>&1)
+          ctest --test-dir build --output-on-failure
           rc=$?
+          # Run the binary directly too: it prints the checks/failures summary
+          # that ctest swallows, and that summary is how the annotation reports.
+          out=$(./build/ld_tests 2>&1)
           echo "$out"
           summary=$(echo "$out" | grep -E "checks, .* failures" | tail -1)
-          echo "::notice title=UnitTests::rc=$rc | ${summary:-no summary}"
+          echo "::notice title=UnitTests::rc=$rc | ${summary:-no-summary}"
           exit $rc
 
       - name: Sanitizer build (ASan + UBSan)
